@@ -25,6 +25,7 @@ Environment it reads (all already on the Render service except the optional ones
 
 Routes: POST /webhook (and /tg), GET /health, GET /healthz, GET /metrics.
 """
+import base64
 import datetime
 import hashlib
 import hmac
@@ -179,6 +180,12 @@ class Config:
 
         self.public_url = (os.environ.get("PUBLIC_URL")
                            or os.environ.get("RENDER_EXTERNAL_URL") or "").strip().rstrip("/")
+        # Voice replies: a voice note in gets a voice note back.
+        self.tts_enabled = (os.environ.get("TTS_ENABLED") or "1").strip() not in ("0", "false", "False")
+        self.tts_model = (os.environ.get("TTS_MODEL") or "gemini-3.8-flash-lite-tts").strip()
+        self.tts_voice = (os.environ.get("TTS_VOICE") or "Charon").strip()
+        self.tts_style = (os.environ.get("TTS_STYLE") or "casual, friendly").strip()
+        self.tts_max_chars = _int("TTS_MAX_CHARS", 600)
         self.keepalive_minutes = _int("KEEPALIVE_MINUTES", 10)
         self.keepalive_url = (os.environ.get("KEEPALIVE_URL") or "").strip()
         if not self.keepalive_url and self.keepalive_minutes > 0 and self.public_url:
@@ -438,6 +445,29 @@ class Telegram:
             sent += 1
         return sent
 
+    def send_voice(self, chat_id, audio, caption=None, filename="reply.mp3",
+                   mime_type="audio/mpeg"):
+        """Send an MP3 as a Telegram voice note. Telegram accepts OGG/Opus, MP3 or
+        M4A for voice messages, so no audio conversion beyond MP3 is needed."""
+        fields = {"chat_id": str(chat_id)}
+        if caption:
+            fields["caption"] = caption[:1024]
+        body, content_type = _multipart(fields, "voice", filename, audio, mime_type)
+        request = urllib.request.Request(
+            self._api_url("sendVoice"), data=body, method="POST",
+            headers={"Content-Type": content_type, "User-Agent": USER_AGENT})
+        try:
+            with urllib.request.urlopen(request, timeout=self.timeout) as response:
+                data = json.loads(response.read().decode())
+        except urllib.error.HTTPError as error:
+            raise TelegramError("sendVoice HTTP %s: %s"
+                                % (error.code, error.read().decode("utf-8", "replace")[:300]))
+        except urllib.error.URLError as error:
+            raise TelegramError("sendVoice unreachable: %s" % error)
+        if not data.get("ok"):
+            raise TelegramError("sendVoice failed: %s" % data.get("description"))
+        return data.get("result")
+
     def send_typing(self, chat_id):
         try:
             self.call("sendChatAction", {"chat_id": chat_id, "action": "typing"}, timeout=10)
@@ -621,14 +651,126 @@ class GroqStt:
         return text
 
 
+# ------------------------------------------------------------------------ tts
+class TtsError(Exception):
+    pass
+
+
+class GeminiTts:
+    """Text to speech through Gemini's Interactions API (v1beta).
+
+    Verified against the current docs: POST /v1beta/interactions with
+    {model, input:[{type:user_input, content:[{type:text, text, annotations:[
+    {type:speech_metadata, style}]}]}], response_format:{type:audio},
+    generation_config:{speech_config:[{voice}]}}. The audio comes back in
+    steps[].content[] as an "audio" block holding base64 WAV (24 kHz mono 16 bit).
+
+    The WAV is turned into MP3 in-process with lameenc, so the image needs no
+    ffmpeg: Telegram accepts MP3 for voice messages.
+    """
+
+    def __init__(self, key, base, model, voice, style="casual, friendly", timeout=45):
+        self.key = key
+        self.base = base.rstrip("/")
+        self.model = model
+        self.voice = voice
+        self.style = style
+        self.timeout = timeout
+
+    @property
+    def ready(self):
+        return bool(self.key)
+
+    def synth(self, text):
+        if not self.key:
+            raise TtsError("GEMINI_API_KEY is not set")
+        payload = {
+            "model": self.model,
+            "input": [{
+                "type": "user_input",
+                "content": [{
+                    "type": "text",
+                    "text": text,
+                    "annotations": [{"type": "speech_metadata", "style": self.style}],
+                }],
+            }],
+            "response_format": {"type": "audio"},
+            "generation_config": {"speech_config": [{"voice": self.voice}]},
+        }
+        request = urllib.request.Request(
+            "%s/v1beta/interactions" % self.base, data=json.dumps(payload).encode(),
+            method="POST",
+            headers={"Content-Type": "application/json", "x-goog-api-key": self.key,
+                     "User-Agent": USER_AGENT})
+        started = time.time()
+        try:
+            with urllib.request.urlopen(request, timeout=self.timeout) as response:
+                data = json.loads(response.read().decode())
+        except urllib.error.HTTPError as error:
+            raise TtsError("HTTP %s %s" % (error.code,
+                                           error.read().decode("utf-8", "replace")[:300]))
+        except urllib.error.URLError as error:
+            raise TtsError("unreachable: %s" % error)
+        wav = self._extract_audio(data)
+        mp3 = self._to_mp3(wav)
+        log.info("tts %d chars -> %d bytes mp3 in %.2fs", len(text), len(mp3),
+                 time.time() - started)
+        return mp3
+
+    @staticmethod
+    def _extract_audio(data):
+        for step in data.get("steps") or []:
+            for content in (step or {}).get("content") or []:
+                if (content or {}).get("type") == "audio" and content.get("data"):
+                    return base64.b64decode(content["data"])
+
+        def walk(node):
+            if isinstance(node, dict):
+                if node.get("type") == "audio" and node.get("data"):
+                    return node["data"]
+                for value in node.values():
+                    found = walk(value)
+                    if found:
+                        return found
+            elif isinstance(node, list):
+                for value in node:
+                    found = walk(value)
+                    if found:
+                        return found
+            return None
+
+        found = walk(data)
+        if not found:
+            raise TtsError("no audio in the TTS response")
+        return base64.b64decode(found)
+
+    @staticmethod
+    def _pcm(wav):
+        if wav[:4] != b"RIFF":
+            return wav
+        index = wav.find(b"data", 12)
+        return wav[index + 8:] if index > 0 else wav[44:]
+
+    def _to_mp3(self, wav):
+        import lameenc  # imported here so a missing wheel only disables voice replies
+        pcm = self._pcm(wav)
+        encoder = lameenc.Encoder()
+        encoder.set_bit_rate(48)
+        encoder.set_in_sample_rate(24000)
+        encoder.set_channels(1)
+        encoder.set_quality(2)
+        return encoder.encode(pcm) + encoder.flush()
+
+
 # ------------------------------------------------------------------------ bot
 class Bot:
-    def __init__(self, config, store, telegram, gemini, stt):
+    def __init__(self, config, store, telegram, gemini, stt, tts=None):
         self.config = config
         self.store = store
         self.telegram = telegram
         self.gemini = gemini
         self.stt = stt
+        self.tts = tts
         self.started_at = time.time()
         self.turns = 0
         self.last_turn = None
@@ -740,7 +882,17 @@ class Bot:
         except ModelError as error:
             log.error("model chain failed: %s", error)
             reply = APOLOGY
-        self.telegram.send_message(chat_id, reply)
+        delivered_voice = False
+        if (kind == "voice" and self.tts is not None and self.tts.ready
+                and self.config.tts_enabled and len(reply) <= self.config.tts_max_chars):
+            try:
+                audio = self.tts.synth(reply)
+                self.telegram.send_voice(chat_id, audio, caption=reply)
+                delivered_voice = True
+            except Exception as error:
+                log.warning("voice reply failed, sending text instead: %s", error)
+        if not delivered_voice:
+            self.telegram.send_message(chat_id, reply)
         self.store.add_message(chat_id, "user", user_text)
         if model_used:
             # Never feed an apology back to the model as if it had said it.
@@ -780,6 +932,8 @@ class Bot:
                         "ok": bool(r[5])} for r in rows],
             "model_chain": self.config.models,
             "voice_ready": self.stt.ready,
+            "tts": {"enabled": bool(self.tts and self.tts.ready and self.config.tts_enabled),
+                    "model": self.config.tts_model, "voice": self.config.tts_voice},
             "allowed_users": sorted(self.config.allowed_users),
         }
 
@@ -800,7 +954,10 @@ class App:
                              timeout=config.request_timeout)
         self.stt = GroqStt(config.groq_key, config.groq_base, model=config.stt_model,
                            language=config.stt_language, timeout=config.request_timeout)
-        self.bot = Bot(config, self.store, self.telegram, self.gemini, self.stt)
+        self.tts = GeminiTts(config.gemini_key, config.gemini_base, config.tts_model,
+                             config.tts_voice, config.tts_style,
+                             timeout=config.request_timeout)
+        self.bot = Bot(config, self.store, self.telegram, self.gemini, self.stt, self.tts)
         self.queue = queue.Queue(maxsize=200)
         self.started = time.time()
 
@@ -948,6 +1105,11 @@ def main():
              "from WEBHOOK_SECRET" if config.webhook_secret_given else "derived from the bot token")
     if not config.groq_key:
         log.warning("GROQ_API_KEY is empty: voice notes cannot be transcribed")
+    if config.tts_enabled and config.gemini_key:
+        log.info("voice replies: %s voice=%s style=%r", config.tts_model,
+                 config.tts_voice, config.tts_style)
+    else:
+        log.info("voice replies: off (text only)")
 
     app = App(config)
     threading.Thread(target=app.worker, name="turn-worker", daemon=True).start()

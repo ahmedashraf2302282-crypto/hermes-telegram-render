@@ -9,6 +9,10 @@ ENV PYTHONUNBUFFERED=1 \
 
 WORKDIR /app
 
+# lameenc: in-process MP3 encoding for voice replies, so the image needs no
+# ffmpeg. Pinned; a manylinux wheel exists for cp312, so no compiler is needed.
+RUN pip install --no-cache-dir lameenc==1.9.0
+
 # tzdata so the bot knows the real Cairo time (Egypt observes DST again).
 RUN apt-get update \
     && apt-get install -y --no-install-recommends tzdata \
