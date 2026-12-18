@@ -182,9 +182,13 @@ class Config:
                            or os.environ.get("RENDER_EXTERNAL_URL") or "").strip().rstrip("/")
         # Voice replies: a voice note in gets a voice note back.
         self.tts_enabled = (os.environ.get("TTS_ENABLED") or "1").strip() not in ("0", "false", "False")
-        self.tts_model = (os.environ.get("TTS_MODEL") or "gemini-3.8-flash-lite-tts").strip()
+        # The model and voice are the ones his Hermes bot used, so the voice he
+        # knows is the voice he gets: gemini-3.1-flash-tts-preview, Charon, no
+        # style prompt (the old config had none).
+        self.tts_model = (os.environ.get("TTS_MODEL") or "gemini-3.1-flash-tts-preview").strip()
         self.tts_voice = (os.environ.get("TTS_VOICE") or "Charon").strip()
-        self.tts_style = (os.environ.get("TTS_STYLE") or "casual, friendly").strip()
+        self.tts_style = (os.environ.get("TTS_STYLE") or "").strip()
+        self.tts_api = (os.environ.get("TTS_API") or "auto").strip().lower()
         self.tts_max_chars = _int("TTS_MAX_CHARS", 600)
         self.keepalive_minutes = _int("KEEPALIVE_MINUTES", 10)
         self.keepalive_url = (os.environ.get("KEEPALIVE_URL") or "").strip()
@@ -657,24 +661,31 @@ class TtsError(Exception):
 
 
 class GeminiTts:
-    """Text to speech through Gemini's Interactions API (v1beta).
+    """Text to speech, on both Gemini TTS surfaces.
 
-    Verified against the current docs: POST /v1beta/interactions with
-    {model, input:[{type:user_input, content:[{type:text, text, annotations:[
-    {type:speech_metadata, style}]}]}], response_format:{type:audio},
-    generation_config:{speech_config:[{voice}]}}. The audio comes back in
-    steps[].content[] as an "audio" block holding base64 WAV (24 kHz mono 16 bit).
+    Two shapes, both verified against the current docs:
+    - generateContent (the legacy preview models, including the
+      gemini-3.1-flash-tts-preview his Hermes bot used): POST
+      /v1beta/models/{model}:generateContent with
+      generationConfig.responseModalities ["AUDIO"] and
+      speechConfig.voiceConfig.prebuiltVoiceConfig.voiceName. Audio comes back
+      in candidates[0].content.parts[].inlineData.data, headerless 24 kHz PCM
+      for that model.
+    - Interactions (the 3.8 models): POST /v1beta/interactions with
+      response_format {type: audio} and generation_config.speech_config,
+      returning base64 WAV in steps[].content[].
 
-    The WAV is turned into MP3 in-process with lameenc, so the image needs no
+    The audio is turned into MP3 in-process with lameenc, so the image needs no
     ffmpeg: Telegram accepts MP3 for voice messages.
     """
 
-    def __init__(self, key, base, model, voice, style="casual, friendly", timeout=45):
+    def __init__(self, key, base, model, voice, style="", timeout=45, api="auto"):
         self.key = key
         self.base = base.rstrip("/")
         self.model = model
         self.voice = voice
         self.style = style
+        self.api = api
         self.timeout = timeout
 
     @property
@@ -684,38 +695,72 @@ class GeminiTts:
     def synth(self, text):
         if not self.key:
             raise TtsError("GEMINI_API_KEY is not set")
-        payload = {
-            "model": self.model,
-            "input": [{
-                "type": "user_input",
-                "content": [{
-                    "type": "text",
-                    "text": text,
-                    "annotations": [{"type": "speech_metadata", "style": self.style}],
-                }],
-            }],
-            "response_format": {"type": "audio"},
-            "generation_config": {"speech_config": [{"voice": self.voice}]},
-        }
-        request = urllib.request.Request(
-            "%s/v1beta/interactions" % self.base, data=json.dumps(payload).encode(),
-            method="POST",
-            headers={"Content-Type": "application/json", "x-goog-api-key": self.key,
-                     "User-Agent": USER_AGENT})
+        prefer_interactions = self.api == "interactions" or (
+            self.api == "auto" and "3.8" in self.model)
+        first, second = (
+            (self._synth_interactions, self._synth_generate) if prefer_interactions
+            else (self._synth_generate, self._synth_interactions))
         started = time.time()
         try:
+            audio = first(text)
+        except TtsError as error:
+            if self.api in ("interactions", "generate"):
+                raise
+            log.info("tts via %s failed (%s), trying the other surface",
+                     first.__name__, error)
+            audio = second(text)
+        mp3 = self._to_mp3(audio)
+        log.info("tts %d chars -> %d bytes mp3 in %.2fs via %s", len(text), len(mp3),
+                 time.time() - started, self.model)
+        return mp3
+
+    def _post(self, url, payload):
+        request = urllib.request.Request(
+            url, data=json.dumps(payload).encode(), method="POST",
+            headers={"Content-Type": "application/json", "x-goog-api-key": self.key,
+                     "User-Agent": USER_AGENT})
+        try:
             with urllib.request.urlopen(request, timeout=self.timeout) as response:
-                data = json.loads(response.read().decode())
+                return json.loads(response.read().decode())
         except urllib.error.HTTPError as error:
             raise TtsError("HTTP %s %s" % (error.code,
                                            error.read().decode("utf-8", "replace")[:300]))
         except urllib.error.URLError as error:
             raise TtsError("unreachable: %s" % error)
-        wav = self._extract_audio(data)
-        mp3 = self._to_mp3(wav)
-        log.info("tts %d chars -> %d bytes mp3 in %.2fs", len(text), len(mp3),
-                 time.time() - started)
-        return mp3
+
+    def _synth_generate(self, text):
+        part = {"text": text}
+        if self.style:
+            part["speech_metadata"] = {"style": self.style}
+        payload = {
+            "contents": [{"parts": [part]}],
+            "generationConfig": {
+                "responseModalities": ["AUDIO"],
+                "speechConfig": {"voiceConfig": {
+                    "prebuiltVoiceConfig": {"voiceName": self.voice}}},
+            },
+        }
+        data = self._post("%s/v1beta/models/%s:generateContent" % (self.base, self.model),
+                          payload)
+        for candidate in data.get("candidates") or []:
+            for chunk in (candidate.get("content") or {}).get("parts") or []:
+                inline = (chunk or {}).get("inlineData") or (chunk or {}).get("inline_data")
+                if inline and inline.get("data"):
+                    return base64.b64decode(inline["data"])
+        raise TtsError("no inline audio in the TTS response")
+
+    def _synth_interactions(self, text):
+        content = {"type": "text", "text": text}
+        if self.style:
+            content["annotations"] = [{"type": "speech_metadata", "style": self.style}]
+        payload = {
+            "model": self.model,
+            "input": [{"type": "user_input", "content": [content]}],
+            "response_format": {"type": "audio"},
+            "generation_config": {"speech_config": [{"voice": self.voice}]},
+        }
+        data = self._post("%s/v1beta/interactions" % self.base, payload)
+        return self._extract_audio(data)
 
     @staticmethod
     def _extract_audio(data):
@@ -956,7 +1001,7 @@ class App:
                            language=config.stt_language, timeout=config.request_timeout)
         self.tts = GeminiTts(config.gemini_key, config.gemini_base, config.tts_model,
                              config.tts_voice, config.tts_style,
-                             timeout=config.request_timeout)
+                             timeout=config.request_timeout, api=config.tts_api)
         self.bot = Bot(config, self.store, self.telegram, self.gemini, self.stt, self.tts)
         self.queue = queue.Queue(maxsize=200)
         self.started = time.time()
