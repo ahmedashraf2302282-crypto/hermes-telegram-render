@@ -854,6 +854,20 @@ def make_handler(app):
         do_HEAD = do_GET
 
         def do_POST(self):
+            # Read the body before deciding anything. An early return that leaves
+            # the body in the socket desynchronises the next request on the same
+            # keep-alive connection (the proxy then sees garbage as a method and
+            # gets a 501), which showed up as intermittent 501s in production.
+            try:
+                length = int(self.headers.get("Content-Length") or 0)
+            except ValueError:
+                length = 0
+            if length > MAX_BODY:
+                self.close_connection = True
+                self._send(413, {"ok": False, "error": "too large"})
+                return
+            body = self.rfile.read(length) if length > 0 else b""
+
             if self.path.split("?")[0] not in ("/webhook", "/tg"):
                 self._send(404, {"ok": False, "error": "not found"})
                 return
@@ -864,15 +878,11 @@ def make_handler(app):
                     log.warning("webhook call with wrong secret from %s", self.address_string())
                     self._send(403, {"ok": False, "error": "forbidden"})
                     return
-            try:
-                length = int(self.headers.get("Content-Length") or 0)
-            except ValueError:
-                length = 0
-            if length <= 0 or length > MAX_BODY:
-                self._send(413, {"ok": False, "error": "bad length"})
+            if not body:
+                self._send(400, {"ok": False, "error": "empty body"})
                 return
             try:
-                update = json.loads(self.rfile.read(length).decode())
+                update = json.loads(body.decode())
             except (ValueError, UnicodeDecodeError):
                 self._send(400, {"ok": False, "error": "bad json"})
                 return
